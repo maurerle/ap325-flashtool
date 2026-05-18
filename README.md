@@ -22,7 +22,7 @@ patched bootloader source and prebuilt binary.
 ## Prerequisites
 
 - Python 3.11 or newer (uses `asyncio.TaskGroup`).
-- `pyserial` (`pip install pyserial`).
+- `pyserial` (`pip install pyserial` or `sudo apt install python3-pyserial-asyncio-fast).
 - `ip`, `ssh`, `scp`, `ping` available on `$PATH`. Linux/macOS/FreeBSD or
   Windows (Windows uses `netsh`).
 - Root, or `CAP_NET_ADMIN` (to add a host IP) plus `CAP_NET_BIND_SERVICE` (to
@@ -31,6 +31,9 @@ patched bootloader source and prebuilt binary.
 - A USB-to-serial adapter wired to the AP's RJ45 console port (Cisco pinout).
 - The AP's wired ethernet on the same L2 segment as your host — either
   directly, or via a switch when flashing multiple devices.
+
+Stop Network Manager interrupting:
+- `sudo systemctl stop tftpd-hpa.service NetworkManager`
 
 ## Files you'll need
 
@@ -96,7 +99,7 @@ will be pointed at the external server. The tool no longer needs
 sudo python3 flash_aruba_ap325.py \
     --bootloader  u-boot.mbn \
     --initramfs   openwrt-ipq806x-generic-aruba_ap-325-initramfs.ari \
-    --sysupgrade  openwrt-ipq806x-generic-aruba_ap-325-squashfs-sysupgrade.bin \
+    --sysupgrade  gluon-ffac-v2025.1.1-aruba-ap-325-sysupgrade.bin \
     --interface   eth0 \
     --host-ip     192.168.1.50/24 \
     --external-tftp 192.168.1.1 \

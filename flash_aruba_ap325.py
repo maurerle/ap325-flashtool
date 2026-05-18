@@ -46,6 +46,10 @@ PATCHED_VERSION = "1.5.7.2"
 # The bootloader file is always requested under this name by APBoot.
 BOOTLOADER_TFTP_NAME = "u-boot.mbn"
 
+APBOOT_BANNER_RE = re.compile(rb"APBoot (?P<version>\S+) \(build (?P<build>\S+)\)")
+AUTOBOOT_STOP_RE = re.compile(rb"to stop autoboot:")
+OS_BOOT_RE       = re.compile(rb"Booting OS partition")
+
 # TFTP wire format
 TFTP_OPCODES = {1: "RRQ", 2: "WRQ", 3: "DATA", 4: "ACK", 5: "ERROR"}
 TFTP_ERRORS = {
@@ -246,60 +250,35 @@ async def run_tftp_server(host_ip: IPv4Address, files: Dict[str, Path]):
 def set_host_ip(ipinterface: IPv4Interface, network_device: str):
     """Add ipinterface to network_device for the lifetime of the context.
 
-    Differs from fritzflash.py's variant: refuses to silently inherit an IP
-    that was already configured (would otherwise be deleted on exit even
-    though we didn't add it).
+    Refuses to silently inherit an IP that was already configured (would
+    otherwise be deleted on exit even though we didn't add it).
     """
     log = logging.getLogger("net")
     if IS_POSIX:
-        start_cmd = [
-            "ip",
-            "addr",
-            "add",
-            ipinterface.with_prefixlen,
-            "dev",
-            network_device,
-        ]
-        stop_cmd = [
-            "ip",
-            "addr",
-            "delete",
-            ipinterface.with_prefixlen,
-            "dev",
-            network_device,
-        ]
+        start_cmd = ["ip", "addr", "add", ipinterface.with_prefixlen, "dev", network_device]
+        stop_cmd  = ["ip", "addr", "delete", ipinterface.with_prefixlen, "dev", network_device]
     else:
         start_cmd = [
-            "netsh",
-            "interface",
-            "ipv4",
-            "add",
-            "address",
-            network_device,
-            str(ipinterface.ip),
-            str(ipinterface.netmask),
+            "netsh", "interface", "ipv4", "add", "address",
+            network_device, str(ipinterface.ip), str(ipinterface.netmask),
         ]
         stop_cmd = [
-            "netsh",
-            "interface",
-            "ipv4",
-            "delete",
-            "address",
-            network_device,
-            str(ipinterface.ip),
+            "netsh", "interface", "ipv4", "delete", "address",
+            network_device, str(ipinterface.ip),
         ]
 
     result = run(start_cmd, capture_output=True)
     stderr = result.stderr.decode(errors="replace")
     if result.returncode != 0:
-        if "exists" in stderr.lower() or result.returncode == 2:
+        if "already assigned" in stderr.lower():
             raise RuntimeError(
                 f"host IP {ipinterface} already configured on {network_device}. "
                 f"Remove it first (`ip addr del {ipinterface.with_prefixlen} dev "
                 f"{network_device}`) or pass a different --host-ip."
             )
         raise RuntimeError(
-            f"failed to add {ipinterface} to {network_device} (rc={result.returncode}): {stderr}"
+            f"failed to add {ipinterface} to {network_device} "
+            f"(rc={result.returncode}): {stderr}"
         )
 
     log.info("added %s to %s", ipinterface, network_device)
@@ -312,11 +291,48 @@ def set_host_ip(ipinterface: IPv4Interface, network_device: str):
         run(stop_cmd, capture_output=True)
 
 
-# ----- serial helpers (sync; called from asyncio.to_thread) ---------------- #
+# ----- low-level serial primitives (sync; called from asyncio.to_thread) --- #
 
 
 def _decode(b: bytes) -> str:
     return b.decode("ascii", errors="replace").rstrip()
+
+
+def _serial_read_until_any(
+    ser: serial.Serial,
+    log,
+    patterns: list[re.Pattern],
+    timeout: float,
+) -> tuple[re.Match, bytes]:
+    combined = re.compile(b"|".join(p.pattern for p in patterns))
+    deadline = time.monotonic() + timeout
+    buf = b""
+    log_buf = b""
+    while time.monotonic() < deadline:
+        chunk = ser.read(ser.in_waiting or 1)
+        if chunk:
+            buf += chunk
+            log_buf += chunk
+            while b"\n" in log_buf:
+                line, log_buf = log_buf.split(b"\n", 1)
+                decoded = _decode(line)
+                if decoded:
+                    log.debug("<<< %s", decoded)
+            m = combined.search(buf)
+            if m:
+                return m, buf
+    raise TimeoutError(
+        f"timed out after {timeout:.0f}s waiting for any of "
+        f"{[p.pattern for p in patterns]}"
+    )
+
+def _check_os_boot(match: re.Match, buf: bytes, log) -> None:
+    """Raise a clear error if the buffer contains an OS-boot marker."""
+    if OS_BOOT_RE.search(buf):
+        raise RuntimeError(
+            "device is booting OS - missed the autoboot window; "
+            "power-cycle to retry"
+        )
 
 
 def serial_wait_prompt(ser: serial.Serial, log) -> list:
@@ -347,64 +363,11 @@ def serial_run(ser: serial.Serial, log, cmd, wait: bool = True) -> Optional[list
 
 
 def serial_read_until(ser: serial.Serial, log, needle: bytes, timeout: float) -> bytes:
-    """Read raw bytes until `needle` appears or `timeout` elapses. Returns buffered bytes."""
-    start = time.monotonic()
-    buf = b""
-    while time.monotonic() - start < timeout:
-        chunk = ser.read(256)
-        if chunk:
-            buf += chunk
-            decoded = _decode(chunk)
-            if decoded:
-                log.debug("<<< %s", decoded)
-            if needle in buf:
-                return buf
-    raise TimeoutError(f"timed out waiting for {needle!r}")
-
-
-def serial_read_until_pattern(
-    ser: serial.Serial, log, pattern: bytes, timeout: float
-) -> re.Match:
-    start = time.monotonic()
-    buf = b""
-    rx = re.compile(pattern)
-    while time.monotonic() - start < timeout:
-        chunk = ser.read(256)
-        if chunk:
-            buf += chunk
-            decoded = _decode(chunk)
-            if decoded:
-                log.debug("<<< %s", decoded)
-            m = rx.search(buf)
-            if m:
-                return m
-    raise TimeoutError(f"timed out waiting for pattern {pattern!r}")
-
-
-def serial_stop_autoboot(
-    ser: serial.Serial, log, device_ip: IPv4Address, tftp_ip: IPv4Address
-):
-    """Interrupt autoboot, then set static IP env. Static-IP variant: no DHCP."""
-    log.info("waiting for autoboot prompt")
-    buf = b""
-    while b"<Enter> to stop autoboot:" not in buf:
-        chunk = ser.read()
-        if not chunk:
-            continue
-        buf += chunk
-        buf = buf.split(b"\n", 1)[-1]
-        if b"Booting OS partition" in buf:
-            raise RuntimeError(
-                "device is booting OS, missed the autoboot window - power-cycle to retry"
-            )
-
-    ser.write(b"\r\n")
-    serial_wait_prompt(ser, log)
-    serial_run(ser, log, "autoreboot off")
-    serial_run(ser, log, f"setenv ipaddr {device_ip}")
-    serial_run(ser, log, "setenv netmask 255.255.255.0")
-    serial_run(ser, log, f"setenv serverip {tftp_ip}")
-    serial_run(ser, log, "setenv autostart no")
+    """Read raw bytes until ``needle`` appears or ``timeout`` elapses."""
+    _, buf = _serial_read_until_any(
+        ser, log, [re.compile(re.escape(needle))], timeout
+    )
+    return buf
 
 
 def serial_netget(ser: serial.Serial, log, filename: str, load_addr: str = "44000000") -> int:
@@ -420,17 +383,64 @@ def serial_netget(ser: serial.Serial, log, filename: str, load_addr: str = "4400
     return int(m.group(1))
 
 
+# ----- APBoot interaction helpers ------------------------------------------ #
+
+
+def _wait_for_apboot_banner(
+    ser: serial.Serial, log, timeout: float
+) -> tuple[str, bool]:
+    """Block until an APBoot banner arrives.
+
+    Raises ``RuntimeError`` immediately if an OS-boot line is seen instead.
+    Returns ``(version_string, flash_bootloader_needed)``.
+    """
+    m, buf = _serial_read_until_any(
+        ser, log, [APBOOT_BANNER_RE, OS_BOOT_RE], timeout
+    )
+    _check_os_boot(m, buf, log)
+    version = m.group("version").decode("ascii")
+    build   = m.group("build").decode("ascii")
+    log.info("found APBoot %s (build %s)", version, build)
+    flash_needed = version != PATCHED_VERSION
+    if not flash_needed:
+        log.info("device already runs the patched bootloader")
+    return version, flash_needed
+
+
+def serial_stop_autoboot(
+    ser: serial.Serial, log, device_ip: IPv4Address, tftp_ip: IPv4Address
+):
+    """Interrupt autoboot, then set static IP env. Static-IP variant: no DHCP.
+
+    Raises ``RuntimeError`` if the device boots the OS before we can intervene.
+    """
+    log.info("waiting for autoboot prompt")
+    m, buf = _serial_read_until_any(
+        ser, log, [AUTOBOOT_STOP_RE, OS_BOOT_RE], timeout=60
+    )
+    _check_os_boot(m, buf, log)
+
+    ser.write(b"\r\n")
+    serial_wait_prompt(ser, log)
+    serial_run(ser, log, "autoreboot off")
+    serial_run(ser, log, f"setenv ipaddr {device_ip}")
+    serial_run(ser, log, "setenv netmask 255.255.255.0")
+    serial_run(ser, log, f"setenv serverip {tftp_ip}")
+    serial_run(ser, log, f"setenv gatewayip {tftp_ip}")
+    serial_run(ser, log, "setenv autostart no")
+
+
 # ----- step implementations (sync, run inside asyncio.to_thread) ----------- #
 
 
-def detect_baud(port_path: str, log) -> int:
-    """Try 9600 first, then 115200. Returns the rate at which an APBoot banner
-    was seen. Blocks indefinitely until a device shows up — keeps alternating
-    baud rates with a brief pause between attempts."""
-    banner_rx = re.compile(rb"APBoot (?P<version>\S+) \(build (?P<build>\S+)\)")
-    candidates = [BAUD_STOCK, BAUD_PATCHED]
+def detect_baud(port_path: str, log) -> tuple[int, bool]:
+    """Try BAUD_PATCHED then BAUD_STOCK in rotation until an APBoot banner is seen.
+
+    Returns ``(baud_rate, flash_bootloader_needed)``.
+    Blocks indefinitely - keeps alternating baud rates until a device appears.
+    """
+    candidates = [BAUD_PATCHED, BAUD_STOCK]
     idx = 0
-    warned_already_booting = False
     while True:
         baud = candidates[idx % 2]
         log.info("listening for APBoot banner at %d baud", baud)
@@ -438,36 +448,15 @@ def detect_baud(port_path: str, log) -> int:
             with serial.Serial(
                 port=port_path, baudrate=baud, timeout=SERIAL_TIMEOUT, xonxoff=True
             ) as ser:
-                end = time.monotonic() + 10
-                buf = b""
-                while time.monotonic() < end:
-                    chunk = ser.read(256)
-                    if not chunk:
-                        continue
-                    buf += chunk
-                    decoded = _decode(chunk)
-                    if decoded:
-                        log.debug("<<< %s", decoded)
-                    if b"Booting OS partition" in buf and not warned_already_booting:
-                        log.warning(
-                            "device is already booting OS - power-cycle to interrupt"
-                        )
-                        warned_already_booting = True
-                    m = banner_rx.search(buf)
-                    if m:
-                        version = m.group("version").decode("ascii")
-                        log.info(
-                            "found APBoot %s at %d baud (build %s)",
-                            version,
-                            baud,
-                            m.group("build").decode("ascii"),
-                        )
-                        if version == PATCHED_VERSION:
-                            log.info(
-                                "device appears to already run the patched bootloader; "
-                                "continuing with full 3-step flow anyway"
-                            )
-                        return baud
+                try:
+                    _version, flash_needed = _wait_for_apboot_banner(ser, log, timeout=10)
+                    return baud, flash_needed
+                except RuntimeError:
+                    # OS-boot warning already logged inside _check_os_boot;
+                    # fall through so the operator can power-cycle.
+                    log.warning("power-cycle the device to retry")
+                except TimeoutError:
+                    pass
         except serial.SerialException as e:
             log.error("serial error on %s: %s", port_path, e)
             time.sleep(2)
@@ -482,7 +471,11 @@ def flash_bootloader_step(
     tftp_ip: IPv4Address,
     log,
 ):
-    log.info("STEP 1: flashing patched bootloader (%s) at %d baud", BOOTLOADER_TFTP_NAME, baud_in)
+    log.info(
+        "STEP 1: flashing patched bootloader (%s) at %d baud",
+        BOOTLOADER_TFTP_NAME,
+        baud_in,
+    )
     with serial.Serial(
         port=port_path, baudrate=baud_in, timeout=SERIAL_TIMEOUT, xonxoff=True
     ) as ser:
@@ -491,11 +484,40 @@ def flash_bootloader_step(
         serial_run(ser, log, "sf probe 0")
         serial_run(ser, log, "sf erase 220000 100000")
         log.warning(
-            "writing SPI flash - DO NOT interrupt or power off the device until the prompt returns"
+            "writing SPI flash - DO NOT interrupt or power off until the prompt returns"
         )
         serial_run(ser, log, f"sf write 44000000 220000 {size:x}")
         serial_run(ser, log, "reset", wait=False)
     log.info("STEP 1 complete; device should reboot into the patched bootloader")
+
+
+def wait_apboot(port_path: str, log) -> int:
+    """Wait for the patched APBoot banner after a reflash/reset.
+
+    Falls back to BAUD_STOCK with a warning if the banner does not appear at
+    BAUD_PATCHED within 15 s (a saved env ``baudrate`` override can cause this).
+    Returns the baud rate at which the banner was seen.
+    """
+    log.info("STEP 2: waiting for patched APBoot at %d baud", BAUD_PATCHED)
+    for baud in (BAUD_PATCHED, BAUD_STOCK):
+        try:
+            with serial.Serial(
+                port=port_path, baudrate=baud, timeout=SERIAL_TIMEOUT, xonxoff=True
+            ) as ser:
+                _wait_for_apboot_banner(ser, log, timeout=15)
+                return baud
+        except TimeoutError:
+            if baud == BAUD_PATCHED:
+                log.warning(
+                    "no APBoot banner at %d baud; trying %d. "
+                    "If this works, the device's stock env stored a `baudrate` "
+                    "override - consider `setenv baudrate 115200; saveenv`.",
+                    BAUD_PATCHED,
+                    BAUD_STOCK,
+                )
+    raise RuntimeError(
+        "patched APBoot banner not seen at either baud rate after reflash"
+    )
 
 
 def repartition_and_boot_initramfs_step(
@@ -503,39 +525,19 @@ def repartition_and_boot_initramfs_step(
     device_ip: IPv4Address,
     tftp_ip: IPv4Address,
     initramfs_name: str,
+    baud: int,
     log,
 ):
-    log.info("STEP 2: waiting for patched APBoot at %d baud", BAUD_PATCHED)
-
-    # Patched APBoot uses CONFIG_BAUDRATE=115200. If a stock-saveenv'd baudrate
-    # was preserved, the device may still be at 9600 - fall back and warn.
-    baud = BAUD_PATCHED
-    try:
-        with serial.Serial(
-            port=port_path, baudrate=BAUD_PATCHED, timeout=SERIAL_TIMEOUT, xonxoff=True
-        ) as ser:
-            serial_read_until_pattern(
-                ser, log, rb"APBoot (\S+) \(build (\S+)\)", timeout=15
-            )
-    except TimeoutError:
-        log.warning(
-            "no APBoot banner at 115200; trying 9600. If this works, the device's stock "
-            "env stored a `baudrate` override. Consider `setenv baudrate 115200; saveenv`."
-        )
-        baud = BAUD_STOCK
-
     with serial.Serial(
         port=port_path, baudrate=baud, timeout=SERIAL_TIMEOUT, xonxoff=True
     ) as ser:
-        # First half: erase NAND, then reset (board_late_init recreates default
-        # aos0/aos1/ubifs volumes which we then reshape below).
         serial_stop_autoboot(ser, log, device_ip, tftp_ip)
         serial_run(ser, log, "nand device 0")
-        log.warning("erasing NAND - this takes ~30 seconds")
+        log.warning("erasing NAND")
         serial_run(ser, log, "nand erase.chip")
         serial_run(ser, log, "reset", wait=False)
 
-    # Second half: re-stop autoboot, reshape UBI volumes, tftpboot initramfs.
+    # Re-stop autoboot after the NAND-wipe reset, reshape UBI, then tftpboot.
     log.info("STEP 2 (cont): waiting for APBoot after NAND wipe")
     with serial.Serial(
         port=port_path, baudrate=baud, timeout=SERIAL_TIMEOUT, xonxoff=True
@@ -573,16 +575,17 @@ def sysupgrade_step(
                 "OpenWrt did not show a console-activation prompt within 4 minutes"
             ) from e
         ser.write(b"\r\n")
-        time.sleep(2)
-        log.info("configuring device IP %s on br-lan via serial", device_ip)
-        # Remove any default 192.168.1.1 OpenWrt may have already configured -
-        # multiple parallel devices would otherwise collide on that address.
-        ser.write(b"ip addr flush dev br-lan 2>/dev/null\r\n")
+        time.sleep(20)  # wait for network to come up
+
+        log.info("flush IP on br-lan via serial")
+        serial_run(ser, log, b"ip addr flush dev br-lan 2>/dev/null\r\n", wait=False)
+        log.info("configuring device IP %s on eth0 via serial", device_ip)
+        serial_run(ser, log, f"ip addr add {device_ip}/24 dev eth0\r\n".encode("ascii"), wait=False)
         time.sleep(0.5)
-        ser.write(f"ip addr add {device_ip}/24 dev br-lan\r\n".encode("ascii"))
-        time.sleep(0.5)
-        ser.write(b"ip link set br-lan up\r\n")
+        serial_run(ser, log, b"ip link set eth0 up\r\n", wait=False)
         time.sleep(1)
+        serial_run(ser, log, b"service firewall stop\r\n", wait=False)
+
         # Drain serial briefly so the log shows any errors from the commands.
         end = time.monotonic() + 2
         while time.monotonic() < end:
@@ -591,76 +594,22 @@ def sysupgrade_step(
                 decoded = _decode(chunk)
                 if decoded:
                     log.debug("<<< %s", decoded)
+        time.sleep(1)
 
-    # Wait for SSH reachable. If br-lan failed, try eth0 as a fallback.
-    if not wait_for_ssh(device_ip, timeout=30, log=log):
-        log.warning("device unreachable on br-lan; trying eth0 fallback")
-        with serial.Serial(
-            port=port_path,
-            baudrate=BAUD_PATCHED,
-            timeout=SERIAL_TIMEOUT,
-            xonxoff=True,
-        ) as ser:
-            ser.write(b"ip addr flush dev eth0 2>/dev/null\r\n")
-            time.sleep(0.5)
-            ser.write(f"ip addr add {device_ip}/24 dev eth0\r\n".encode("ascii"))
-            time.sleep(0.5)
-            ser.write(b"ip link set eth0 up\r\n")
-            time.sleep(2)
         if not wait_for_ssh(device_ip, timeout=30, log=log):
             raise RuntimeError(
                 f"could not reach {device_ip}:22 from host; check switch and host IP"
             )
 
     log.info("uploading %s to %s:/tmp/", sysupgrade_path.name, device_ip)
+    scp_upload(device_ip, sysupgrade_path)
+    log.info("running sysupgrade on device (will disconnect on reboot)")
     try:
-        scp_upload(device_ip, sysupgrade_path)
-        log.info("running sysupgrade on device (will disconnect on reboot)")
-        try:
-            ssh_run(
-                device_ip,
-                ["sysupgrade", "-n", f"/tmp/{sysupgrade_path.name}"],
-            )
-        except CalledProcessError as e:
-            # sysupgrade reboots the device, causing SSH to disconnect with a
-            # non-zero exit code. Anything non-zero here we treat as success
-            # because the alternative (a clean exit) doesn't happen.
-            log.info("ssh disconnected (rc=%d) — expected on sysupgrade reboot", e.returncode)
-    except Exception as e:
-        log.warning("SCP/SSH path failed (%s); falling back to TFTP over serial", e)
-        sysupgrade_over_serial(port_path, sysupgrade_path.name, tftp_ip, log)
-
-
-def sysupgrade_over_serial(
-    port_path: str, sysupgrade_name: str, tftp_ip: IPv4Address, log
-):
-    """Last-resort fallback: drive sysupgrade entirely from the serial console
-    using busybox's TFTP client against the configured TFTP server."""
-    with serial.Serial(
-        port=port_path, baudrate=BAUD_PATCHED, timeout=SERIAL_TIMEOUT, xonxoff=True
-    ) as ser:
-        ser.write(
-            f"tftp -g -r {sysupgrade_name} -l /tmp/sysupgrade.bin {tftp_ip}\r\n".encode("ascii")
-        )
-        time.sleep(2)
-        end = time.monotonic() + 120
-        while time.monotonic() < end:
-            chunk = ser.read(256)
-            if chunk:
-                decoded = _decode(chunk)
-                if decoded:
-                    log.debug("<<< %s", decoded)
-                if b"#" in chunk:  # rough shell-prompt detection
-                    break
-        ser.write(b"sysupgrade -n /tmp/sysupgrade.bin\r\n")
-        # sysupgrade will reboot the device. Drain serial until that happens.
-        end = time.monotonic() + 180
-        while time.monotonic() < end:
-            chunk = ser.read(256)
-            if chunk:
-                decoded = _decode(chunk)
-                if decoded:
-                    log.debug("<<< %s", decoded)
+        ssh_run(device_ip, ["sysupgrade", "-n", f"/tmp/{sysupgrade_path.name}"])
+    except CalledProcessError as e:
+        # sysupgrade reboots the device, causing SSH to disconnect with a
+        # non-zero exit code - treat any non-zero exit as expected success.
+        log.info("ssh disconnected (rc=%d) - expected on sysupgrade reboot", e.returncode)
 
 
 # ----- network reachability + ssh/scp ------------------------------------- #
@@ -681,28 +630,22 @@ def wait_for_ssh(host: IPv4Address, timeout: float, log) -> bool:
 def _ssh_args(user: str) -> list:
     null_file = "/dev/null" if IS_POSIX else "NUL"
     return [
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        f"UserKnownHostsFile={null_file}",
-        "-o",
-        "HostKeyAlgorithms=+ssh-rsa,ssh-dss",
-        "-o",
-        "PubkeyAuthentication=no",
-        "-o",
-        "PreferredAuthentications=password,keyboard-interactive",
-        "-o",
-        "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", f"UserKnownHostsFile={null_file}",
+        "-o", "PubkeyAuthentication=no",
+        "-o", "PreferredAuthentications=password,keyboard-interactive",
+        "-o", "BatchMode=yes",
     ]
 
 
 def ssh_run(host: IPv4Address, cmd: list, user: str = "root"):
     args = ["ssh", *_ssh_args(user), f"{user}@{host}", *cmd]
+    logging.getLogger("ssh").debug("running: %s", " ".join(args))
     run(args, capture_output=True).check_returncode()
 
 
 def scp_upload(host: IPv4Address, file: Path, user: str = "root", target: str = "/tmp/"):
-    args = ["scp", *_ssh_args(user), str(file), f"{user}@{host}:{target}"]
+    args = ["scp", "-O", *_ssh_args(user), str(file), f"{user}@{host}:{target}"]
     run(args).check_returncode()
 
 
@@ -712,6 +655,24 @@ def scp_upload(host: IPv4Address, file: Path, user: str = "root", target: str = 
 class PortAdapter(logging.LoggerAdapter):
     def process(self, msg, kwargs):
         return f"[{self.extra['port']}] {msg}", kwargs
+
+
+def _run_one_device(
+    port_path: str,
+    device_ip: IPv4Address,
+    tftp_ip: IPv4Address,
+    initramfs_name: str,
+    sysupgrade_path: Path,
+    log,
+):
+    baud, flash_bootloader_needed = detect_baud(port_path, log)
+    if flash_bootloader_needed:
+        flash_bootloader_step(port_path, baud, device_ip, tftp_ip, log)
+        baud = wait_apboot(port_path, log)
+    repartition_and_boot_initramfs_step(
+        port_path, device_ip, tftp_ip, initramfs_name, baud, log
+    )
+    sysupgrade_step(port_path, device_ip, tftp_ip, sysupgrade_path, log)
 
 
 async def flash_port_loop(
@@ -733,7 +694,7 @@ async def flash_port_loop(
                 sysupgrade_path,
                 log,
             )
-            log.info("DONE — power-cycle to flash the next device on this port")
+            log.info("DONE - power-cycle to flash the next device on this port")
         except asyncio.CancelledError:
             log.info("port worker cancelled; exiting")
             raise
@@ -741,22 +702,6 @@ async def flash_port_loop(
             log.error("FAILED: %s", e, exc_info=True)
             log.info("continuing - waiting for the next device on this port")
         await asyncio.sleep(2)
-
-
-def _run_one_device(
-    port_path: str,
-    device_ip: IPv4Address,
-    tftp_ip: IPv4Address,
-    initramfs_name: str,
-    sysupgrade_path: Path,
-    log,
-):
-    baud = detect_baud(port_path, log)
-    flash_bootloader_step(port_path, baud, device_ip, tftp_ip, log)
-    repartition_and_boot_initramfs_step(
-        port_path, device_ip, tftp_ip, initramfs_name, log
-    )
-    sysupgrade_step(port_path, device_ip, tftp_ip, sysupgrade_path, log)
 
 
 # ----- CLI / main ---------------------------------------------------------- #
@@ -773,51 +718,35 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--bootloader",
-        required=True,
-        type=Path,
+        "--bootloader", required=True, type=Path,
         help="patched APBoot binary (served as u-boot.mbn over TFTP)",
     )
     parser.add_argument(
-        "--initramfs",
-        required=True,
-        type=Path,
+        "--initramfs", required=True, type=Path,
         help="OpenWrt initramfs .ari (tftp-booted in Step 2)",
     )
     parser.add_argument(
-        "--sysupgrade",
-        required=True,
-        type=Path,
+        "--sysupgrade", required=True, type=Path,
         help="OpenWrt sysupgrade .bin (uploaded via SCP in Step 3)",
     )
     parser.add_argument(
-        "--interface",
-        required=True,
+        "--interface", required=True,
         help="host network interface (e.g. eth0) on which to add --host-ip",
     )
     parser.add_argument(
-        "--host-ip",
-        required=True,
+        "--host-ip", required=True,
         help="host IP address with prefix, e.g. 192.168.1.1/24",
     )
     parser.add_argument(
-        "--port",
-        action="append",
-        required=True,
-        dest="ports",
+        "--port", action="append", required=True, dest="ports",
         help="serial port to drive (repeatable, e.g. --port /dev/ttyUSB0)",
     )
     parser.add_argument(
-        "--device-ip-base",
-        type=int,
-        default=10,
+        "--device-ip-base", type=int, default=10,
         help="starting host octet for auto-assigned device IPs (default: 10)",
     )
     parser.add_argument(
-        "--external-tftp",
-        type=IPv4Address,
-        default=None,
-        metavar="IP",
+        "--external-tftp", type=IPv4Address, default=None, metavar="IP",
         help=(
             "use an external TFTP server at this IP instead of starting an "
             "embedded one. You're responsible for serving u-boot.mbn, the "
@@ -826,8 +755,7 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--log-level",
-        default="INFO",
+        "--log-level", default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
     )
     return parser.parse_args()
@@ -839,7 +767,6 @@ def setup_logging(level: str):
         datefmt="%H:%M:%S",
         level=level,
     )
-    # asyncio chatter at DEBUG is overwhelming; keep it quiet unless requested.
     logging.getLogger("asyncio").setLevel(logging.WARNING)
 
 
@@ -892,9 +819,7 @@ async def amain(args):
         log.info("TFTP server: external at %s (embedded server disabled)", tftp_ip)
         log.info(
             "  expected files on that server: %s, %s, %s",
-            BOOTLOADER_TFTP_NAME,
-            args.initramfs.name,
-            args.sysupgrade.name,
+            BOOTLOADER_TFTP_NAME, args.initramfs.name, args.sysupgrade.name,
         )
     else:
         log.info("TFTP server: embedded at %s:%d", tftp_ip, TFTP_PORT)
@@ -908,9 +833,7 @@ async def amain(args):
             for port, dev_ip in port_to_ip.items():
                 tg.create_task(
                     flash_port_loop(
-                        port,
-                        dev_ip,
-                        tftp_ip,
+                        port, dev_ip, tftp_ip,
                         args.initramfs.name,
                         files[args.sysupgrade.name],
                     )
