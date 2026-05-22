@@ -22,6 +22,7 @@ import platform
 import re
 import socket
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from ipaddress import IPv4Address, IPv4Interface, ip_interface
@@ -291,6 +292,31 @@ def set_host_ip(ipinterface: IPv4Interface, network_device: str):
         run(stop_cmd, capture_output=True)
 
 
+# asyncio cancellation propagates to the `await` on asyncio.to_thread, but
+# concurrent.futures cannot stop a running thread - so the thread (running
+# blocking serial reads in `detect_baud` etc.) keeps going long after the user
+# hit Ctrl+C. We work around that by storing a per-thread Event in a
+# threading.local; the asyncio side sets it on cancel, and blocking loops
+# check it at the top of each iteration and bail out via WorkerCancelled.
+
+
+class WorkerCancelled(Exception):
+    """Raised inside worker threads when the parent task is cancelled."""
+
+
+_thread_state = threading.local()
+
+
+def _set_cancel_event(event: Optional[threading.Event]) -> None:
+    _thread_state.cancel_event = event
+
+
+def _check_cancel() -> None:
+    event = getattr(_thread_state, "cancel_event", None)
+    if event is not None and event.is_set():
+        raise WorkerCancelled("worker cancelled")
+
+
 # ----- low-level serial primitives (sync; called from asyncio.to_thread) --- #
 
 
@@ -309,6 +335,7 @@ def _serial_read_until_any(
     buf = b""
     log_buf = b""
     while time.monotonic() < deadline:
+        _check_cancel()
         chunk = ser.read(ser.in_waiting or 1)
         if chunk:
             buf += chunk
@@ -339,6 +366,7 @@ def serial_wait_prompt(ser: serial.Serial, log) -> list:
     """Read lines until 'apboot> ' prompt. Returns lines seen (without prompt)."""
     res = []
     while True:
+        _check_cancel()
         line = ser.readline().strip()
         if not line:
             continue
@@ -434,14 +462,15 @@ def serial_stop_autoboot(
 
 
 def detect_baud(port_path: str, log) -> tuple[int, bool]:
-    """Try BAUD_PATCHED then BAUD_STOCK in rotation until an APBoot banner is seen.
+    """Try BAUD_STOCK then BAUD_PATCHED in rotation until an APBoot banner is seen.
 
     Returns ``(baud_rate, flash_bootloader_needed)``.
     Blocks indefinitely - keeps alternating baud rates until a device appears.
     """
-    candidates = [BAUD_PATCHED, BAUD_STOCK]
+    candidates = [BAUD_STOCK, BAUD_PATCHED]
     idx = 0
     while True:
+        _check_cancel()
         baud = candidates[idx % 2]
         log.info("listening for APBoot banner at %d baud", baud)
         try:
@@ -619,6 +648,7 @@ def wait_for_ssh(host: IPv4Address, timeout: float, log) -> bool:
     log.info("waiting for ssh on %s (timeout %.0fs)", host, timeout)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        _check_cancel()
         try:
             with socket.create_connection((str(host), 22), timeout=2):
                 return True
@@ -663,16 +693,21 @@ def _run_one_device(
     tftp_ip: IPv4Address,
     initramfs_name: str,
     sysupgrade_path: Path,
+    cancel_event: threading.Event,
     log,
 ):
-    baud, flash_bootloader_needed = detect_baud(port_path, log)
-    if flash_bootloader_needed:
-        flash_bootloader_step(port_path, baud, device_ip, tftp_ip, log)
-        baud = wait_apboot(port_path, log)
-    repartition_and_boot_initramfs_step(
-        port_path, device_ip, tftp_ip, initramfs_name, baud, log
-    )
-    sysupgrade_step(port_path, device_ip, tftp_ip, sysupgrade_path, log)
+    _set_cancel_event(cancel_event)
+    try:
+        baud, flash_bootloader_needed = detect_baud(port_path, log)
+        if flash_bootloader_needed:
+            flash_bootloader_step(port_path, baud, device_ip, tftp_ip, log)
+            baud = wait_apboot(port_path, log)
+        repartition_and_boot_initramfs_step(
+            port_path, device_ip, tftp_ip, initramfs_name, baud, log
+        )
+        sysupgrade_step(port_path, device_ip, tftp_ip, sysupgrade_path, log)
+    finally:
+        _set_cancel_event(None)
 
 
 async def flash_port_loop(
@@ -683,25 +718,32 @@ async def flash_port_loop(
     sysupgrade_path: Path,
 ):
     log = PortAdapter(logging.getLogger("port"), {"port": Path(port_path).name})
-    while True:
-        try:
-            await asyncio.to_thread(
-                _run_one_device,
-                port_path,
-                device_ip,
-                tftp_ip,
-                initramfs_name,
-                sysupgrade_path,
-                log,
-            )
-            log.info("DONE - power-cycle to flash the next device on this port")
-        except asyncio.CancelledError:
-            log.info("port worker cancelled; exiting")
-            raise
-        except Exception as e:
-            log.error("FAILED: %s", e, exc_info=True)
-            log.info("continuing - waiting for the next device on this port")
-        await asyncio.sleep(2)
+    cancel_event = threading.Event()
+    try:
+        while True:
+            try:
+                await asyncio.to_thread(
+                    _run_one_device,
+                    port_path,
+                    device_ip,
+                    tftp_ip,
+                    initramfs_name,
+                    sysupgrade_path,
+                    cancel_event,
+                    log,
+                )
+                log.info("DONE - power-cycle to flash the next device on this port")
+            except Exception as e:
+                log.error("FAILED: %s", e, exc_info=True)
+                log.info("continuing - waiting for the next device on this port")
+            await asyncio.sleep(2)
+    except asyncio.CancelledError:
+        # Signal the (possibly still-running) worker thread to exit its
+        # blocking loops, so asyncio.run's shutdown_default_executor() doesn't
+        # have to wait the full THREAD_JOIN_TIMEOUT for it.
+        cancel_event.set()
+        log.info("port worker cancelled; exiting")
+        raise
 
 
 # ----- CLI / main ---------------------------------------------------------- #
