@@ -38,9 +38,10 @@ TFTP_PORT = 69
 TFTP_TIMEOUT = 5
 TFTP_MAX_RETRIES = 5
 SERIAL_TIMEOUT = 5
+SERIAL_WAIT = 120
 
-BAUD_STOCK = 9600
 BAUD_PATCHED = 115200
+BAUD_STOCK = BAUD_PATCHED # 9600
 
 PATCHED_VERSION = "1.5.7.2"
 
@@ -467,18 +468,18 @@ def detect_baud(port_path: str, log) -> tuple[int, bool]:
     Returns ``(baud_rate, flash_bootloader_needed)``.
     Blocks indefinitely - keeps alternating baud rates until a device appears.
     """
-    candidates = [BAUD_STOCK, BAUD_PATCHED]
     idx = 0
     while True:
         _check_cancel()
-        baud = candidates[idx % 2]
+        # when flashing onto devices with new bootloader - change here
+        baud = BAUD_STOCK
         log.info("listening for APBoot banner at %d baud", baud)
         try:
             with serial.Serial(
                 port=port_path, baudrate=baud, timeout=SERIAL_TIMEOUT, xonxoff=True
             ) as ser:
                 try:
-                    _version, flash_needed = _wait_for_apboot_banner(ser, log, timeout=10)
+                    _version, flash_needed = _wait_for_apboot_banner(ser, log, timeout=SERIAL_WAIT)
                     return baud, flash_needed
                 except RuntimeError:
                     # OS-boot warning already logged inside _check_os_boot;
@@ -490,7 +491,7 @@ def detect_baud(port_path: str, log) -> tuple[int, bool]:
             log.error("serial error on %s: %s", port_path, e)
             time.sleep(2)
         idx += 1
-        log.info("no banner yet, switching baud and waiting again")
+        log.info("no banner yet, waiting again")
 
 
 def flash_bootloader_step(
@@ -590,6 +591,12 @@ def sysupgrade_step(
     sysupgrade_path: Path,
     log,
 ):
+    """
+    Waits for openwrt initramfs to boot.
+    Sets up network on the device,
+    connects to it via SSH, copies the sysupgrade via scp.
+    Finally waits for the sysupgrade to boot.
+    """
     log.info("STEP 3: waiting for OpenWrt initramfs to boot")
 
     with serial.Serial(
@@ -639,6 +646,22 @@ def sysupgrade_step(
         # sysupgrade reboots the device, causing SSH to disconnect with a
         # non-zero exit code - treat any non-zero exit as expected success.
         log.info("ssh disconnected (rc=%d) - expected on sysupgrade reboot", e.returncode)
+
+    log.info("waiting for successful sysupgrade boot")
+
+    with serial.Serial(
+        port=port_path, baudrate=BAUD_PATCHED, timeout=SERIAL_TIMEOUT, xonxoff=True
+    ) as ser:
+        try:
+            serial_read_until(
+                ser, log, b"Please press Enter to activate this console", timeout=240
+            )
+        except TimeoutError as e:
+            raise RuntimeError(
+                "OpenWrt did not show a console-activation prompt within 4 minutes"
+            ) from e
+        ser.write(b"\r\n")
+    log.info("did boot from sysupgrade")
 
 
 # ----- network reachability + ssh/scp ------------------------------------- #
