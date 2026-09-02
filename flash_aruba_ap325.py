@@ -632,7 +632,7 @@ def sysupgrade_step(
                     log.debug("<<< %s", decoded)
         time.sleep(1)
 
-        if not wait_for_ssh(device_ip, timeout=30, log=log):
+        if not wait_for_ssh(device_ip, timeout=60, log=log):
             raise RuntimeError(
                 f"could not reach {device_ip}:22 from host; check switch and host IP"
             )
