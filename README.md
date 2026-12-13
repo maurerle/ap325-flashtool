@@ -39,9 +39,9 @@ Stop Network Manager interrupting:
 
 - `u-boot.mbn` — the patched APBoot. Build from [the bootloader
   repo][apboot] or grab a release.
-- `openwrt-ipq806x-generic-aruba_ap-325-initramfs.ari` — OpenWrt initramfs
+- `openwrt-ipq806x-generic-aruba_ap-32x-initramfs.ari` — OpenWrt initramfs
   image (booted into RAM for the install).
-- `openwrt-ipq806x-generic-aruba_ap-325-squashfs-sysupgrade.bin` — OpenWrt
+- `openwrt-ipq806x-generic-aruba_ap-32x-squashfs-sysupgrade.bin` — OpenWrt
   sysupgrade image (written to NAND).
 
 Both OpenWrt images come from a regular OpenWrt build for the `ipq806x/generic`
@@ -52,8 +52,8 @@ target with the `aruba_ap-325` profile.
 ```bash
 sudo python3 flash_aruba_ap325.py \
     --bootloader u-boot.mbn \
-    --initramfs   openwrt-ipq806x-generic-aruba_ap-325-initramfs.ari \
-    --sysupgrade  openwrt-ipq806x-generic-aruba_ap-325-squashfs-sysupgrade.bin \
+    --initramfs   openwrt-ipq806x-generic-aruba_ap-32x-initramfs.ari \
+    --sysupgrade  openwrt-ipq806x-generic-aruba_ap-32x-squashfs-sysupgrade.bin \
     --interface   eth0 \
     --host-ip     192.168.1.1/24 \
     --port        /dev/ttyUSB0
@@ -72,8 +72,8 @@ unique IP in the host's subnet (`.10`, `.11`, … by default; override with
 ```bash
 sudo python3 flash_aruba_ap325.py \
     --bootloader u-boot.mbn \
-    --initramfs   openwrt-ipq806x-generic-aruba_ap-325-initramfs.ari \
-    --sysupgrade  openwrt-ipq806x-generic-aruba_ap-325-squashfs-sysupgrade.bin \
+    --initramfs   openwrt-ipq806x-generic-aruba_ap-32x-initramfs.ari \
+    --sysupgrade  openwrt-ipq806x-generic-aruba_ap-32x-squashfs-sysupgrade.bin \
     --interface   eth0 \
     --host-ip     192.168.1.1/24 \
     --port        /dev/ttyUSB0 \
@@ -98,8 +98,8 @@ will be pointed at the external server. The tool no longer needs
 ```bash
 sudo python3 flash_aruba_ap325.py \
     --bootloader  u-boot.mbn \
-    --initramfs   openwrt-ipq806x-generic-aruba_ap-325-initramfs.ari \
-    --sysupgrade  gluon-ffac-v2025.1.1-aruba-ap-325-sysupgrade.bin \
+    --initramfs   openwrt-ipq806x-generic-aruba_ap-32x-initramfs.ari \
+    --sysupgrade  gluon-ffac-v2026.0.6-aruba-ap-32x-sysupgrade.bin \
     --interface   eth0 \
     --host-ip     192.168.1.50/24 \
     --external-tftp 192.168.1.1 \
