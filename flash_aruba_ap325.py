@@ -451,6 +451,8 @@ def serial_stop_autoboot(
 
     ser.write(b"\r\n")
     serial_wait_prompt(ser, log)
+    serial_run(ser, log, "setenv disable_reset_button yes")
+    serial_run(ser, log, "saveenv")
     serial_run(ser, log, "autoreboot off")
     serial_run(ser, log, f"setenv ipaddr {device_ip}")
     serial_run(ser, log, "setenv netmask 255.255.255.0")
